@@ -129,6 +129,21 @@ export function apply(ctx, config) {
     return null
   }
 
+  /**
+   * Read a plain reply as a decision. Deliberately a tiny closed vocabulary:
+   * this only runs while a plan is awaiting an answer, and it exists because a
+   * chat or IM session has no card to click.
+   * @param text - the user's message text.
+   * @returns 'confirm', 'decline', or null when the reply is something else.
+   */
+  const decisionOf = text => {
+    const value = String(text ?? '').trim().replace(/[。．.!！,，、\s]+$/u, '')
+    if (value === '') return null
+    if (/^(确认|确认开工|开始|好|好的|可以|行|继续|开工|同意|ok|okay|yes|y|confirm)$/iu.test(value)) return 'confirm'
+    if (/^(不对|不|别做|先别做|停|停下|取消|算了|no|n|decline|cancel)$/iu.test(value)) return 'decline'
+    return null
+  }
+
   const foldPlan = (state, event) => {
     const call = toolCallOf(event)
 
@@ -177,6 +192,19 @@ export function apply(ctx, config) {
 
     // `/task-align confirm|edit …|decline|done` — the decision itself, recorded
     // by the command, so no marker parsing and no "did the user click" guessing.
+    // A typed reply is a decision too: in a chat or IM session there is no card
+    // to click, and waiting for someone to remember `/task-align confirm` is not
+    // a confirmation flow. Narrow trigger: the reply standing alone, plan open.
+    if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+      if (state.status !== 'awaiting') return state
+      const blocks = Array.isArray(event.data.content) ? event.data.content : []
+      const text = blocks.filter(b => b && b.type === 'text').map(b => String(b.text ?? '')).join('\n')
+      const decision = decisionOf(text)
+      if (decision === 'confirm') return { ...state, status: 'approved', decidedBy: 'reply' }
+      if (decision === 'decline') return { ...state, status: 'declined', decidedBy: 'reply' }
+      return state
+    }
+
     if (event.type === 'command/run' && event.data?.name === 'task-align') {
       const text = String(event.data.args ?? '').trim()
       if (/^(done|finish|完成|结束|收工)$/i.test(text)) {
@@ -273,6 +301,9 @@ export function apply(ctx, config) {
       'finishes shows the user nothing for minutes and then jumps straight to the end.',
       'When the user adds or changes a requirement while you are working, stop, restate the WHOLE updated plan',
       '(previous steps plus the change, and say what changed) with isRevision true, then end your turn again.',
+      'When no card is visible (a chat or IM session such as WeChat), the user confirms by replying while the plan',
+      'is open: a bare 确认/开始/好/可以 approves it, 不对/先别做 declines it. Say that in one short line instead',
+      'of expecting them to type the command.',
       'If a result reports the gate opened without confirmation, say so plainly in your next message.',
     ].join(' '),
   }), 'task-align:prompt')
@@ -634,6 +665,25 @@ export function apply(ctx, config) {
       // forces a new card regardless of the existing approval.
       plans.delete(agent)
       denials.delete(agent)
+
+      // A typed reply settles a pending plan: this is the only confirmation a
+      // chat or IM session can give, since it has no card to click.
+      const pending = waiters.get(agent)
+      const decision = pending === undefined ? null : decisionOf(messageText(human))
+      if (decision === 'confirm') {
+        const plan = pending.record
+        approved.set(agent, { restatement: plan.restatement, steps: plan.steps.map(step => ({ text: step.text })) })
+        waiters.delete(agent)
+        gates.set(agent, { state: 'open' })
+        return next()
+      }
+      if (decision === 'decline') {
+        approved.delete(agent)
+        waiters.delete(agent)
+        gates.set(agent, { state: 'closed' })
+        return next()
+      }
+
       gates.set(agent, { state: 'closed' })
     }
     return next()
