@@ -130,6 +130,23 @@ export function apply(ctx, config) {
   }
 
   /**
+   * Name the external chat channel a message came from, if any.
+   *
+   * The Web client sends a bare UUID as `rpcId`; an IM bridge prefixes it with
+   * its channel (`weixin-…`). Only a prefixed id counts as a chat channel, so
+   * the reply-as-decision relaxation can stay confined to sessions that have no
+   * card to click — a normal DSH conversation keeps the stricter rule.
+   * @param rpcId - the message source's rpc id.
+   * @returns the channel prefix, or null for the Web client.
+   */
+  const chatChannelOf = rpcId => {
+    if (typeof rpcId !== 'string') return null
+    const found = /^(.*)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu.exec(rpcId)
+    if (found === null) return null
+    return found[1] === '' ? null : found[1]
+  }
+
+  /**
    * Read a plain reply as a decision. Deliberately a tiny closed vocabulary:
    * this only runs while a plan is awaiting an answer, and it exists because a
    * chat or IM session has no card to click.
@@ -195,7 +212,8 @@ export function apply(ctx, config) {
     // A typed reply is a decision too: in a chat or IM session there is no card
     // to click, and waiting for someone to remember `/task-align confirm` is not
     // a confirmation flow. Narrow trigger: the reply standing alone, plan open.
-    if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+    if (event.type === 'user/message' && event.data?.source?.kind === 'user'
+      && chatChannelOf(event.data.source.rpcId) !== null) {
       if (state.status !== 'awaiting') return state
       const blocks = Array.isArray(event.data.content) ? event.data.content : []
       const text = blocks.filter(b => b && b.type === 'text').map(b => String(b.text ?? '')).join('\n')
@@ -683,7 +701,8 @@ export function apply(ctx, config) {
       // A typed reply settles a pending plan: this is the only confirmation a
       // chat or IM session can give, since it has no card to click.
       const pending = waiters.get(agent)
-      const decision = pending === undefined ? null : decisionOf(messageText(human))
+      const chat = chatChannelOf(human?.source?.rpcId) !== null
+      const decision = pending === undefined || !chat ? null : decisionOf(messageText(human))
       if (decision === 'confirm') {
         const plan = pending.record
         approved.set(agent, { restatement: plan.restatement, steps: plan.steps.map(step => ({ text: step.text })) })
