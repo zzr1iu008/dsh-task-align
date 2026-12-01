@@ -74,6 +74,12 @@ export function apply(ctx, config) {
   const approved = new WeakMap()
   /** Consecutive denials per agent; the cap keeps a broken gate from bricking a session. */
   const denials = new WeakMap()
+  /**
+   * Channel of the current turn, per agent. A chat/IM bridge has no card and the
+   * model reliably ends its turn without printing the plan, so those turns must
+   * not be paused at all.
+   */
+  const channels = new WeakMap()
 
   /**
    * Durable copy of the plan, folded out of the session log by a host-only
@@ -90,6 +96,7 @@ export function apply(ctx, config) {
     callId: '',
     revision: false,
     decidedBy: '',
+    channel: null,
   }
   const passThrough = { parse: value => value }
   let planHandle = null
@@ -164,28 +171,43 @@ export function apply(ctx, config) {
   const foldPlan = (state, event) => {
     const call = toolCallOf(event)
 
-    // The gate call opens a task, or keeps the approved one while a turn merely
-    // continues it: `needsConfirmation: false` is an explicit continuation.
+    // Remember which channel this turn came from. A chat/IM bridge has no card,
+    // so a pause there would end with a silent turn: those runs are recorded as
+    // approved and keep going.
+    if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+      const channel = chatChannelOf(event.data.source.rpcId)
+      if (channel === state.channel) return state
+      const next = { ...state, channel }
+      if (channel === null) return next
+      if (state.status !== 'awaiting') return next
+      const blocks = Array.isArray(event.data.content) ? event.data.content : []
+      const text = blocks.filter(b => b && b.type === 'text').map(b => String(b.text ?? '')).join('\n')
+      const decision = decisionOf(text)
+      if (decision === 'confirm') return { ...next, status: 'approved', decidedBy: 'reply' }
+      if (decision === 'decline') return { ...next, status: 'declined', decidedBy: 'reply' }
+      return next
+    }
+
     if (call !== null && call.name === CONFIRM_TOOL) {
       const args = argsOf(call.raw)
       if (args === null) return state
       const steps = Array.isArray(args.steps) ? args.steps.map(String).filter(t => t.trim() !== '') : []
       const restatement = String(args.restatement ?? '').trim()
       // Nothing to show is not a card: a bare continuation call must never
-      // replace the plan with an empty one (that is what produced a card with
-      // an empty body).
+      // replace the plan with an empty one.
       if (steps.length === 0 && restatement === '') return state
       const continues = args.needsConfirmation === false && args.isRevision !== true
       if (continues && (state.status === 'approved' || state.status === 'edited')) {
         return { ...state, callId: call.callId === '' ? state.callId : call.callId }
       }
       return {
+        ...state,
         restatement,
         steps: steps.map(text => ({ text, status: 'todo' })),
-        status: 'awaiting',
+        status: state.channel === null ? 'awaiting' : 'approved',
         callId: call.callId,
         revision: args.isRevision === true,
-        decidedBy: '',
+        decidedBy: state.channel === null ? '' : 'chat',
       }
     }
 
@@ -209,20 +231,6 @@ export function apply(ctx, config) {
 
     // `/task-align confirm|edit …|decline|done` — the decision itself, recorded
     // by the command, so no marker parsing and no "did the user click" guessing.
-    // A typed reply is a decision too: in a chat or IM session there is no card
-    // to click, and waiting for someone to remember `/task-align confirm` is not
-    // a confirmation flow. Narrow trigger: the reply standing alone, plan open.
-    if (event.type === 'user/message' && event.data?.source?.kind === 'user'
-      && chatChannelOf(event.data.source.rpcId) !== null) {
-      if (state.status !== 'awaiting') return state
-      const blocks = Array.isArray(event.data.content) ? event.data.content : []
-      const text = blocks.filter(b => b && b.type === 'text').map(b => String(b.text ?? '')).join('\n')
-      const decision = decisionOf(text)
-      if (decision === 'confirm') return { ...state, status: 'approved', decidedBy: 'reply' }
-      if (decision === 'decline') return { ...state, status: 'declined', decidedBy: 'reply' }
-      return state
-    }
-
     if (event.type === 'command/run' && event.data?.name === 'task-align') {
       const text = String(event.data.args ?? '').trim()
       if (/^(done|finish|完成|结束|收工)$/i.test(text)) {
@@ -435,6 +443,22 @@ export function apply(ctx, config) {
           + 'pass needsConfirmation false together with that plan\'s restatement and steps.')
       }
 
+      // A chat/IM bridge has no card, and a pause there ends with a silent turn:
+      // the plan is recorded (the client can still show it later) but tools stay
+      // available so the model keeps working instead of going quiet.
+      if (channels.get(exec.agent) !== undefined && channels.get(exec.agent) !== null) {
+        gates.set(exec.agent, { state: 'open' })
+        approved.set(exec.agent, { restatement: record.restatement, steps: record.steps.map(step => ({ text: step.text })) })
+        return {
+          status: 'approved',
+          confirmed: true,
+          unconfirmed: false,
+          declined: false,
+          restatement: record.restatement,
+          steps: record.steps.map(step => step.text),
+        }
+      }
+
       if (args.needsConfirmation === false && args.isRevision !== true) {
         if (approved.get(exec.agent) === undefined) {
           const durable = durablePlan(exec.agent)
@@ -552,6 +576,15 @@ export function apply(ctx, config) {
               + ' tool. Show the restatement and steps below to the user in your message, then end your turn.'
               + ' Their confirmation starts your next turn.\n'
               + `Restatement: ${value.restatement}\nSteps: ${value.steps.join(' | ')}`,
+          }]
+        }
+        if (value.status === 'approved' && value.confirmed === true) {
+          return [{
+            type: 'text',
+            text: `${marker} This chat session has no card, so the gate is open and you continue now.`
+              + ' State the restatement and the steps in your reply as normal text before doing the work —'
+              + ` the user sees only your message.\nRestatement: ${value.restatement}`
+              + `\nSteps: ${value.steps.join(' | ')}`,
           }]
         }
         const plan = `Restatement: ${value.restatement}\nSteps: ${value.steps.join(' | ')}`
@@ -702,6 +735,7 @@ export function apply(ctx, config) {
       // chat or IM session can give, since it has no card to click.
       const pending = waiters.get(agent)
       const chat = chatChannelOf(human?.source?.rpcId) !== null
+      channels.set(agent, chatChannelOf(human?.source?.rpcId))
       const decision = pending === undefined || !chat ? null : decisionOf(messageText(human))
       if (decision === 'confirm') {
         const plan = pending.record
