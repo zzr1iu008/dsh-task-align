@@ -317,12 +317,18 @@ export function apply(ctx, config) {
         'Report single-tool steps too, and never batch several steps into one report at the end.',
       ].join(' '),
       parameters: {
-        step: { type: 'integer', required: true, description: 'The 1-based plan step this update is about.' },
-        status: {
-          type: 'string', required: true, enum: ['doing', 'done', 'skipped'],
-          description: 'doing (started now) | done (finished) | skipped (no longer needed).',
+        type: 'object',
+        properties: {
+          step: { type: 'integer', description: 'The 1-based plan step this update is about.' },
+          status: {
+            type: 'string',
+            enum: ['doing', 'done', 'skipped'],
+            description: 'doing (started now) | done (finished) | skipped (no longer needed).',
+          },
+          note: { type: 'string', description: 'One short line about what happened in this step.' },
         },
-        note: { type: 'string', description: 'One short line about what happened in this step.' },
+        required: ['step', 'status'],
+        additionalProperties: false,
       },
       output: {
         schema: {
@@ -479,24 +485,32 @@ export function apply(ctx, config) {
       'and continue when their answer starts the next turn. Set needsConfirmation false only when this turn',
       'continues a plan the user already approved. Passing false before any plan is approved is refused.',
     ].join(' '),
+    // Full JSON Schema: the registry hands `parameters` to the provider as-is,
+    // and a bare property map is rejected by stricter endpoints (deepseek-account
+    // answered 400 "tools.2.function.parameters must be a JSON Schema").
     parameters: {
-      restatement: {
-        type: 'string', required: true,
-        description: 'One sentence: what you understood the user to be asking for.',
+      type: 'object',
+      properties: {
+        restatement: {
+          type: 'string',
+          description: 'One sentence: what you understood the user to be asking for.',
+        },
+        steps: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'The 3-5 concrete steps you intend to take, in order.',
+        },
+        needsConfirmation: {
+          type: 'boolean',
+          description: 'true when this task is multi-step or ambiguous and the user should confirm first.',
+        },
+        isRevision: {
+          type: 'boolean',
+          description: 'true when the user changed the requirement mid-task and this restates the updated plan.',
+        },
       },
-      steps: {
-        type: 'array', required: true,
-        description: 'The 3-5 concrete steps you intend to take, in order.',
-        items: { type: 'string' },
-      },
-      needsConfirmation: {
-        type: 'boolean', required: true,
-        description: 'true when this task is multi-step or ambiguous and the user should confirm first.',
-      },
-      isRevision: {
-        type: 'boolean',
-        description: 'true when the user changed the requirement mid-task and this restates the updated plan.',
-      },
+      required: ['restatement', 'steps', 'needsConfirmation'],
+      additionalProperties: false,
     },
     output: {
       schema: {
