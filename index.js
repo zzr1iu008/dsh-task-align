@@ -75,6 +75,13 @@ export function apply(ctx, config) {
   /** Consecutive denials per agent; the cap keeps a broken gate from bricking a session. */
   const denials = new WeakMap()
   /**
+   * Turn number per agent. One user message opens one turn, and the fail-open
+   * counter counts TURNS rather than denials: a single PTC program can trip the
+   * gate a dozen times inside one turn, which must not read as "the
+   * confirmation path is broken".
+   */
+  const turns = new WeakMap()
+  /**
    * Channel of the current turn, per agent. A chat/IM bridge has no card and the
    * model reliably ends its turn without printing the plan, so those turns must
    * not be paused at all.
@@ -642,6 +649,7 @@ export function apply(ctx, config) {
       if (/^(done|finish|完成|结束|收工)$/i.test(text)) {
         waiters.delete(agent)
         approved.delete(agent)
+        denials.delete(agent)
         gates.set(agent, { state: 'open' })
         return { kind: 'success', text: '已结束本次任务并打开闸门，下一次动手前会重新对齐。' }
       }
@@ -679,12 +687,14 @@ export function apply(ctx, config) {
         const steps = lines.length > 1
           ? lines.slice(1).map(step => ({ text: step }))
           : plan.steps.map(step => ({ text: step.text }))
+        denials.delete(agent)
         approved.set(agent, { restatement: lines[0] ?? plan.restatement, steps })
         gates.set(agent, { state: 'open' })
         resume(`[task-align] 用户已按这版订正并确认，请按它继续：${lines[0] ?? plan.restatement}`)
         return { kind: 'success', text: '已按你的订正版本开工。' }
       }
       if (text === '' || /^(confirm|ok|yes|y|确认|确认开工|开始|好)$/i.test(text)) {
+        denials.delete(agent)
         approved.set(agent, { restatement: plan.restatement, steps: plan.steps })
         gates.set(agent, { state: 'open' })
         resume(`[task-align] 用户已确认该计划，请继续执行：${plan.restatement}`)
@@ -702,18 +712,22 @@ export function apply(ctx, config) {
     if (!exec.agent) return undefined
     const gate = gates.get(exec.agent)
     if (gate === undefined || gate.state === 'open') return undefined
-    // Fail open after a few denials: if the confirmation tool is broken or the
-    // card never arrives, the session must not be locked out of every tool.
-    const count = (denials.get(exec.agent) ?? 0) + 1
-    denials.set(exec.agent, count)
+    // Fail open after three TURNS of refusals: if the confirmation tool is broken
+    // or the card never arrives, the session must not stay locked out. Counting
+    // turns instead of denials keeps one long code-execution program from opening
+    // the gate by tripping it several times inside the same turn.
+    const turn = turns.get(exec.agent) ?? 0
+    const record = denials.get(exec.agent)
+    const count = record === undefined || record.turn !== turn ? (record?.count ?? 0) + 1 : record.count
+    denials.set(exec.agent, { turn, count })
     if (count > 3) {
       gates.set(exec.agent, { state: 'open' })
-      ctx.logger?.warn?.(`[task-align] gate opened after ${count} denials; the confirmation path may be broken`)
+      ctx.logger?.warn?.(`[task-align] gate opened after ${count} turns of denials; the confirmation path may be broken`)
       return undefined
     }
     return `"${exec.name}" is blocked until the task is confirmed: call ${CONFIRM_TOOL} with your `
       + 'restatement of the task and a 3-5 step plan first, then wait for its result. '
-      + `(${count}/3 before the gate opens by itself.)`
+      + `(${count}/3 turns before the gate opens by itself.)`
   }), 'task-align:guard')
 
   // A human message arms a fresh gate; automated input (goal rounds, schedules,
@@ -729,15 +743,16 @@ export function apply(ctx, config) {
       // requirement change is declared by the model through isRevision, which
       // forces a new card regardless of the existing approval.
       plans.delete(agent)
-      denials.delete(agent)
 
       // A typed reply settles a pending plan: this is the only confirmation a
       // chat or IM session can give, since it has no card to click.
       const pending = waiters.get(agent)
+      turns.set(agent, (turns.get(agent) ?? 0) + 1)
       const chat = chatChannelOf(human?.source?.rpcId) !== null
       channels.set(agent, chatChannelOf(human?.source?.rpcId))
       const decision = pending === undefined || !chat ? null : decisionOf(messageText(human))
       if (decision === 'confirm') {
+        denials.delete(agent)
         const plan = pending.record
         approved.set(agent, { restatement: plan.restatement, steps: plan.steps.map(step => ({ text: step.text })) })
         waiters.delete(agent)
