@@ -65,6 +65,28 @@ npm publish --access public
 
 ### 4. 提 PR 到收录仓库（这就是"上架"）
 
+定稿条目见 **[`marketplace/awesome-dsh-plugin-entry.md`](marketplace/awesome-dsh-plugin-entry.md)**（已过全部自动检查）。命令：
+
+```bash
+# 1) fork 并克隆目录仓库
+gh repo fork awesome-dsh-plugin/awesome-dsh-plugin --clone --remote
+cd awesome-dsh-plugin
+
+# 2) 加一个文件（内容见 marketplace/awesome-dsh-plugin-entry.md 的 --- 之间）
+mkdir -p data/plugins
+$EDITOR data/plugins/zzr1iu008__dsh-task-align.yml
+
+# 3) 提 PR
+git checkout -b add-dsh-task-align
+git add data/plugins/zzr1iu008__dsh-task-align.yml
+git commit -m "Add zzr1iu008/dsh-task-align"
+git push -u origin add-dsh-task-align
+gh pr create --repo awesome-dsh-plugin/awesome-dsh-plugin \
+  --title "Add zzr1iu008/dsh-task-align" \
+  --body-file ../../dsh-task-align/marketplace/awesome-dsh-plugin-entry.md
+```
+
+
 只加**一个文件**：`data/plugins/zzr1iu008__dsh-task-align.yml`
 
 ```yaml
